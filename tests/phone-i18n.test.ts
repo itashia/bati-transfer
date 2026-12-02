@@ -1,0 +1,39 @@
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { describe, expect, test } from "bun:test";
+
+function renderPhoneLanguage(search: string) {
+  const html = readFileSync(new URL("../src-tauri/src/phone.html", import.meta.url), "utf8");
+  const script = html.split("<script>", 2)[1]?.split("</script>", 1)[0];
+  if (!script) throw new Error("Phone page localization script was not found.");
+  const prefix = script.split("const base=", 1)[0];
+  const document = { documentElement: {} as { lang?: string; dir?: string }, title: "", querySelectorAll: () => [] };
+  const context: Record<string, unknown> = {
+    URLSearchParams,
+    location: { search },
+    document,
+  };
+  runInNewContext(`${prefix}\nglobalThis.phoneWords=phoneWords; globalThis.phoneTranslate=t;`, context);
+  return { document, translate: context.phoneTranslate as (key: string) => string };
+}
+
+describe("phone page localization", () => {
+  test("defaults to Persian and sets RTL layout", () => {
+    const { document, translate } = renderPhoneLanguage("");
+    expect(document.documentElement.lang).toBe("fa");
+    expect(document.documentElement.dir).toBe("rtl");
+    expect(translate("chooseFiles")).toBe("انتخاب فایل");
+  });
+
+  test("applies Arabic and English from the QR link", () => {
+    const arabic = renderPhoneLanguage("?lang=ar");
+    expect(arabic.document.documentElement.lang).toBe("ar");
+    expect(arabic.document.documentElement.dir).toBe("rtl");
+    expect(arabic.translate("chooseFiles")).toBe("اختيار الملفات");
+
+    const english = renderPhoneLanguage("?lang=en");
+    expect(english.document.documentElement.lang).toBe("en");
+    expect(english.document.documentElement.dir).toBe("ltr");
+    expect(english.translate("chooseFiles")).toBe("Choose files");
+  });
+});
