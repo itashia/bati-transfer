@@ -18,6 +18,13 @@ function renderPhoneLanguage(search: string) {
 }
 
 describe("phone page localization", () => {
+  test("opens the native phone file picker through a label control", () => {
+    const html = readFileSync(new URL("../src-tauri/src/phone.html", import.meta.url), "utf8");
+    expect(html).toContain('<input id="files" class="file-input" type="file" multiple aria-label="Choose files">');
+    expect(html).toContain('<label id="pick" class="primary" for="files" data-i18n="chooseFiles">Choose files</label>');
+    expect(html).not.toContain('document.querySelector("#pick").addEventListener("click",()=>filesInput.click())');
+  });
+
   test("defaults to Persian and sets RTL layout", () => {
     const { document, translate } = renderPhoneLanguage("");
     expect(document.documentElement.lang).toBe("fa");
