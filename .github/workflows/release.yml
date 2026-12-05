@@ -71,7 +71,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
       - name: Install Android SDK and NDK
-        run: sdkmanager "platforms;android-37" "build-tools;37.0.0" "ndk;27.1.12297006"
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006"
       - name: Install Rust and Android target
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -80,6 +80,8 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Initialize Android project
         run: bun run tauri android init --ci --skip-targets-install
+      - name: Use stable Android API level
+        run: sed -i 's/compileSdk = 37/compileSdk = 36/; s/targetSdk = 37/targetSdk = 36/' src-tauri/gen/android/app/build.gradle.kts
       - name: Build ARM64 APK
         run: bun run android:build
       - name: Store Android APK
