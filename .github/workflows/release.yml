@@ -69,7 +69,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
       - name: Install Android SDK and NDK
         run: sdkmanager "platforms;android-37" "build-tools;37.0.0" "ndk;27.1.12297006"
       - name: Install Rust and Android target

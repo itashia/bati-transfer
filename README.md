@@ -38,7 +38,7 @@ bun install
 bun run tauri dev
 ```
 
-Choose the folder to share, set the transfer limit, and start sharing. Connect your phone to the same Wi-Fi or hotspot and scan the QR code. You can also type the displayed link into the phone's browser.
+Choose the folder to share and start sharing. Connect your phone to the same Wi-Fi or hotspot and scan the QR code. You can also type the displayed link into the phone's browser. The phone keeps every selected file in a queue and sends them in order.
 
 ## Android APK
 
@@ -89,7 +89,7 @@ Bati starts a temporary server only when you choose to share. It listens on the 
 
 ## Performance notes
 
-Transfers are streamed rather than loaded into memory in full. Progress events are rate-limited, transfer history is capped at 100 records, and concurrency is limited to eight transfers. A transfer with no progress for two minutes is stopped; incomplete uploads are removed.
+Transfers are streamed rather than loaded into memory in full. The file queue has no item limit and runs two transfers at a time. Progress events are rate-limited, transfer history is capped at 100 records, and transfers with no progress for two minutes are stopped; incomplete uploads are removed. Connected phones and computers appear in the desktop app and can be disconnected individually.
 
 ## QR code troubleshooting
 

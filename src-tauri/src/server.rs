@@ -17,6 +17,7 @@ use cap_std::{
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     convert::Infallible,
     io,
     path::{Component, Path as FsPath, PathBuf},
@@ -38,6 +39,7 @@ const PHONE_PAGE: &str = include_str!("phone.html");
 const MAX_TRANSFER_HISTORY: usize = 100;
 const PROGRESS_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(120);
 const TRANSFER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const CLIENT_TIMEOUT_MS: u64 = 15_000;
 
 #[derive(Clone, Serialize)]
 pub struct TransferRecord {
@@ -51,6 +53,21 @@ pub struct TransferRecord {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Serialize)]
+pub struct ConnectedClient {
+    pub id: String,
+    pub kind: String,
+    pub browser: String,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Clone)]
+struct ClientState {
+    info: ConnectedClient,
+    disconnected: bool,
+    cancel: watch::Sender<bool>,
+}
+
 #[derive(Clone)]
 pub struct Service {
     root: Arc<Dir>,
@@ -61,13 +78,18 @@ pub struct Service {
     cancellation: watch::Receiver<bool>,
     progress_events: broadcast::Sender<()>,
     permits: Arc<Semaphore>,
-    concurrency: usize,
     valid: Arc<AtomicBool>,
+    clients: Arc<Mutex<HashMap<String, ClientState>>>,
 }
 
 #[derive(Deserialize)]
 struct PathQuery {
     path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClientHeartbeat {
+    id: String,
 }
 
 #[derive(Serialize)]
@@ -117,32 +139,104 @@ impl Service {
             token: Arc::new(token),
             transfers,
             permits: Arc::new(Semaphore::new(concurrency)),
-            concurrency,
             valid,
             emit_progress,
             last_event_at_ms: Arc::new(AtomicU64::new(0)),
             cancellation,
             progress_events,
+            clients: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub async fn connected_clients(&self) -> Vec<ConnectedClient> {
+        let cutoff = now_ms().saturating_sub(CLIENT_TIMEOUT_MS);
+        let clients = self.clients.lock().await;
+        clients
+            .values()
+            .filter(|client| !client.disconnected && client.info.last_seen_ms >= cutoff)
+            .map(|client| client.info.clone())
+            .collect()
+    }
+
+    pub async fn disconnect_client(&self, id: &str) -> bool {
+        let mut clients = self.clients.lock().await;
+        let Some(client) = clients.get_mut(id) else {
+            return false;
+        };
+        if client.disconnected {
+            return false;
+        }
+        client.disconnected = true;
+        let _ = client.cancel.send(true);
+        true
     }
 }
 
 pub fn serve(service: Service) -> Router {
     Router::new()
+        .route("/assets/fonts/yekan-bakh/{font_name}", get(phone_font))
         .route("/{token}", get(phone_page))
         .route("/{token}/api/list", get(list_directory))
+        .route("/{token}/api/client/heartbeat", put(client_heartbeat))
         .route("/{token}/api/upload", put(upload_file))
         .route("/{token}/api/download", get(download_file))
         .route("/{token}/api/preview", get(preview_file))
         .route("/{token}/api/transfers", get(phone_transfers))
         .route("/{token}/api/events", get(phone_events))
-        .route("/{token}/api/config", get(phone_config))
         .with_state(service)
 }
 
-async fn phone_page(Path((token,)): Path<(String,)>, State(service): State<Service>) -> Response {
+async fn phone_font(Path((font_name,)): Path<(String,)>) -> Response {
+    let bytes: &'static [u8] = match font_name.as_str() {
+        "YekanBakh-Thin.ttf" => {
+            &include_bytes!("../../assets/fonts/yekan-bakh/YekanBakh-Thin.ttf")[..]
+        }
+        "YekanBakh-Light.ttf" => {
+            &include_bytes!("../../assets/fonts/yekan-bakh/YekanBakh-Light.ttf")[..]
+        }
+        "YekanBakh-Regular.ttf" => {
+            &include_bytes!("../../assets/fonts/yekan-bakh/YekanBakh-Regular.ttf")[..]
+        }
+        "YekanBakh-Medium.ttf" => {
+            &include_bytes!("../../assets/fonts/yekan-bakh/YekanBakh-Medium.ttf")[..]
+        }
+        "YekanBakh-Bold.ttf" => {
+            &include_bytes!("../../assets/fonts/yekan-bakh/YekanBakh-Bold.ttf")[..]
+        }
+        "YekanBakh-Heavy.ttf" => {
+            &include_bytes!("../../assets/fonts/yekan-bakh/YekanBakh-Heavy.ttf")[..]
+        }
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let mut response = Response::new(Body::from(bytes));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("font/ttf"));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    response
+}
+
+async fn phone_page(
+    Path((token,)): Path<(String,)>,
+    State(service): State<Service>,
+    headers: HeaderMap,
+) -> Response {
     if authorized(&token, &service) {
-        Html(PHONE_PAGE).into_response()
+        if authorize_client(&headers, &service).await.is_err() {
+            return (
+                StatusCode::GONE,
+                "This device has been disconnected by the computer.",
+            )
+                .into_response();
+        }
+        let mut response = Html(PHONE_PAGE).into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
@@ -152,14 +246,77 @@ async fn list_directory(
     Path((token,)): Path<(String,)>,
     Query(query): Query<PathQuery>,
     State(service): State<Service>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<FileEntry>>, (StatusCode, String)> {
     authorize(&token, &service)?;
+    authorize_client(&headers, &service).await?;
     let path = query.path.unwrap_or_default();
     let root = service.root.clone();
     let entries = task::spawn_blocking(move || list_directory_blocking(&root, &path))
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
     Ok(Json(entries))
+}
+
+async fn client_heartbeat(
+    Path((token,)): Path<(String,)>,
+    State(service): State<Service>,
+    headers: HeaderMap,
+    Json(payload): Json<ClientHeartbeat>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    authorize(&token, &service)?;
+    if payload.id.len() < 16
+        || payload.id.len() > 80
+        || !payload
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err((StatusCode::BAD_REQUEST, "Invalid device id.".to_string()));
+    }
+    if let Some(cookie_id) = client_id_from_headers(&headers) {
+        if cookie_id != payload.id {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Device identity mismatch.".to_string(),
+            ));
+        }
+    }
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let (kind, browser) = describe_client(user_agent);
+    let now = now_ms();
+    let mut clients = service.clients.lock().await;
+    if let Some(client) = clients.get_mut(&payload.id) {
+        if client.disconnected {
+            return Err((
+                StatusCode::GONE,
+                "This device has been disconnected by the computer.".to_string(),
+            ));
+        }
+        client.info.kind = kind;
+        client.info.browser = browser;
+        client.info.last_seen_ms = now;
+    } else {
+        let (cancel, _) = watch::channel(false);
+        clients.insert(
+            payload.id.clone(),
+            ClientState {
+                info: ConnectedClient {
+                    id: payload.id.clone(),
+                    kind,
+                    browser,
+                    last_seen_ms: now,
+                },
+                disconnected: false,
+                cancel,
+            },
+        );
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn list_directory_blocking(root: &Dir, path: &str) -> Result<Vec<FileEntry>, (StatusCode, String)> {
@@ -211,6 +368,7 @@ async fn upload_file(
     body: Body,
 ) -> Result<Json<TransferRecord>, (StatusCode, String)> {
     authorize(&token, &service)?;
+    let mut device_cancellation = authorize_client(&headers, &service).await?;
     let relative = query
         .path
         .ok_or((StatusCode::BAD_REQUEST, "Missing target path.".to_string()))?;
@@ -259,6 +417,14 @@ async fn upload_file(
     loop {
         let next_chunk = tokio::select! {
             biased;
+            _ = wait_for_device_disconnect(&mut device_cancellation) => {
+                record.status = "failed".to_string();
+                record.error = Some("The computer disconnected this device.".to_string());
+                upsert(&service, &record).await;
+                drop(file);
+                remove_partial_file(&parent, record.name.clone()).await;
+                return Err((StatusCode::GONE, "This device has been disconnected by the computer.".to_string()));
+            }
             _ = cancellation.changed() => {
                 record.status = "failed".to_string();
                 record.error = Some("Sharing was stopped.".to_string());
@@ -339,8 +505,10 @@ async fn download_file(
     Path((token,)): Path<(String,)>,
     Query(query): Query<PathQuery>,
     State(service): State<Service>,
+    headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
     authorize(&token, &service)?;
+    let device_cancellation = authorize_client(&headers, &service).await?;
     let relative = query
         .path
         .ok_or((StatusCode::BAD_REQUEST, "Missing file path.".to_string()))?;
@@ -376,9 +544,18 @@ async fn download_file(
         let mut buffer = vec![0_u8; 128 * 1024];
         let mut last_progress_update = Instant::now();
         let mut cancellation = body_service.cancellation.clone();
+        let mut device_cancellation = device_cancellation;
         loop {
             let read_result = tokio::select! {
                 biased;
+                _ = wait_for_device_disconnect(&mut device_cancellation) => {
+                    record.status = "failed".to_string();
+                    record.error = Some("The computer disconnected this device.".to_string());
+                    guard.record = record.clone();
+                    upsert(&body_service, &record).await;
+                    yield Err::<Bytes, io::Error>(io::Error::new(io::ErrorKind::Interrupted, "Device disconnected by host."));
+                    return;
+                }
                 _ = cancellation.changed() => {
                     record.status = "failed".to_string();
                     record.error = Some("Sharing was stopped.".to_string());
@@ -447,8 +624,10 @@ async fn preview_file(
     Path((token,)): Path<(String,)>,
     Query(query): Query<PathQuery>,
     State(service): State<Service>,
+    headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
     authorize(&token, &service)?;
+    authorize_client(&headers, &service).await?;
     let relative = query
         .path
         .ok_or((StatusCode::BAD_REQUEST, "Missing file path.".to_string()))?;
@@ -527,17 +706,21 @@ async fn preview_file(
 async fn phone_transfers(
     Path((token,)): Path<(String,)>,
     State(service): State<Service>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<TransferRecord>>, (StatusCode, String)> {
     authorize(&token, &service)?;
+    authorize_client(&headers, &service).await?;
     Ok(Json(service.transfers.lock().await.clone()))
 }
 
 async fn phone_events(
     Path((token,)): Path<(String,)>,
     State(service): State<Service>,
+    headers: HeaderMap,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)>
 {
     authorize(&token, &service)?;
+    let mut device_cancellation = authorize_client(&headers, &service).await?;
     let mut events = service.progress_events.subscribe();
     let mut cancellation = service.cancellation.clone();
     let stream = async_stream::stream! {
@@ -546,6 +729,12 @@ async fn phone_events(
                 result = events.recv() => match result {
                     Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => yield Ok(Event::default().event("transfers-updated")),
                     Err(broadcast::error::RecvError::Closed) => break,
+                },
+                _ = wait_for_device_disconnect(&mut device_cancellation) => {
+                    if device_cancellation.as_ref().is_some_and(|receiver| *receiver.borrow()) {
+                        yield Ok(Event::default().event("client-disconnected"));
+                    }
+                    break;
                 },
                 _ = cancellation.changed() => break,
             }
@@ -558,27 +747,83 @@ async fn phone_events(
     ))
 }
 
-#[derive(Serialize)]
-struct PhoneConfig {
-    concurrency: usize,
-}
-
-async fn phone_config(
-    Path((token,)): Path<(String,)>,
-    State(service): State<Service>,
-) -> Result<Json<PhoneConfig>, (StatusCode, String)> {
-    authorize(&token, &service)?;
-    Ok(Json(PhoneConfig {
-        concurrency: service.concurrency,
-    }))
-}
-
 fn authorize(token: &str, service: &Service) -> Result<(), (StatusCode, String)> {
     if authorized(token, service) {
         Ok(())
     } else {
         Err((StatusCode::NOT_FOUND, "This session has ended.".to_string()))
     }
+}
+
+async fn authorize_client(
+    headers: &HeaderMap,
+    service: &Service,
+) -> Result<Option<watch::Receiver<bool>>, (StatusCode, String)> {
+    let Some(id) = client_id_from_headers(headers) else {
+        return Ok(None);
+    };
+    let clients = service.clients.lock().await;
+    match clients.get(&id) {
+        Some(client) if client.disconnected => Err((
+            StatusCode::GONE,
+            "This device has been disconnected by the computer.".to_string(),
+        )),
+        Some(client) => Ok(Some(client.cancel.subscribe())),
+        None => Ok(None),
+    }
+}
+
+async fn wait_for_device_disconnect(receiver: &mut Option<watch::Receiver<bool>>) {
+    if let Some(receiver) = receiver.as_mut() {
+        let _ = receiver.changed().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn client_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .filter_map(|cookie| cookie.trim().split_once('='))
+        .find_map(|(name, value)| (name == "bati-client-id").then(|| value.to_string()))
+}
+
+fn describe_client(user_agent: &str) -> (String, String) {
+    let ua = user_agent.to_ascii_lowercase();
+    let kind = if ua.contains("ipad") {
+        "ipad"
+    } else if ua.contains("iphone") || ua.contains("ipod") {
+        "iphone"
+    } else if ua.contains("android") && ua.contains("mobile") {
+        "android_phone"
+    } else if ua.contains("android") {
+        "android_tablet"
+    } else if ua.contains("windows") {
+        "windows_pc"
+    } else if ua.contains("macintosh") || ua.contains("mac os") {
+        "mac"
+    } else if ua.contains("linux") {
+        "linux_pc"
+    } else {
+        "other_device"
+    }
+    .to_string();
+    let browser = if ua.contains("edg/") {
+        "Edge"
+    } else if ua.contains("firefox/") {
+        "Firefox"
+    } else if ua.contains("chrome/") || ua.contains("crios/") {
+        "Chrome"
+    } else if ua.contains("safari/") {
+        "Safari"
+    } else {
+        "Browser"
+    }
+    .to_string();
+    (kind, browser)
 }
 
 fn authorized(token: &str, service: &Service) -> bool {

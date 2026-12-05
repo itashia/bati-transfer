@@ -18,11 +18,14 @@ use tokio::{
     task,
 };
 
+const DEFAULT_TRANSFER_WORKERS: usize = 2;
+
 struct RunningServer {
     info: ServerInfo,
     shutdown: oneshot::Sender<()>,
     cancel_transfers: watch::Sender<bool>,
     valid: Arc<AtomicBool>,
+    service: server::Service,
 }
 
 #[derive(Default)]
@@ -37,7 +40,6 @@ struct ServerInfo {
     local_ip: String,
     port: u16,
     folder: String,
-    concurrency: usize,
 }
 
 #[derive(Serialize)]
@@ -129,7 +131,6 @@ fn select_folder() -> Result<Option<String>, String> {
 #[tauri::command]
 async fn start_server(
     folder: String,
-    concurrency: usize,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<ServerInfo, String> {
@@ -160,13 +161,12 @@ async fn start_server(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let count = concurrency.clamp(1, 8);
+    let count = DEFAULT_TRANSFER_WORKERS;
     let info = ServerInfo {
         url: format!("http://{local_ip}:{port}/{token}"),
         local_ip: local_ip.to_string(),
         port,
         folder: root_path.to_string_lossy().into_owned(),
-        concurrency: count,
     };
     let valid = Arc::new(AtomicBool::new(true));
     let (cancel_transfers, transfer_cancellation) = watch::channel(false);
@@ -194,11 +194,13 @@ async fn start_server(
     if server.is_some() {
         return Err("The local server is already running.".to_string());
     }
+    state.transfers.lock().await.clear();
     *server = Some(RunningServer {
         info: info.clone(),
         shutdown: shutdown_tx,
         cancel_transfers,
         valid,
+        service: service.clone(),
     });
     drop(server);
     tauri::async_runtime::spawn(async move {
@@ -231,6 +233,38 @@ async fn get_server(state: State<'_, AppState>) -> Result<Option<ServerInfo>, St
 #[tauri::command]
 async fn get_transfers(state: State<'_, AppState>) -> Result<Vec<TransferRecord>, String> {
     Ok(state.transfers.lock().await.clone())
+}
+
+#[tauri::command]
+async fn get_connected_clients(
+    state: State<'_, AppState>,
+) -> Result<Vec<server::ConnectedClient>, String> {
+    let service = state
+        .server
+        .lock()
+        .await
+        .as_ref()
+        .map(|running| running.service.clone());
+    match service {
+        Some(service) => Ok(service.connected_clients().await),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+async fn disconnect_client(client_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let service = state
+        .server
+        .lock()
+        .await
+        .as_ref()
+        .map(|running| running.service.clone())
+        .ok_or_else(|| "No sharing session is active.".to_string())?;
+    if service.disconnect_client(&client_id).await {
+        Ok(())
+    } else {
+        Err("This device is no longer connected.".to_string())
+    }
 }
 
 async fn stop_server_inner(state: &AppState) {
@@ -266,7 +300,9 @@ pub fn run() {
             start_server,
             stop_server,
             get_server,
-            get_transfers
+            get_transfers,
+            get_connected_clients,
+            disconnect_client
         ])
         .build(tauri::generate_context!())
         .expect("error while building Bati")

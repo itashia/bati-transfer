@@ -4,7 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { makeQrMatrix } from "../qr";
 import { preferredLanguage, translate, type Language, type MessageKey } from "./i18n";
 
-type ServerInfo = { url: string; local_ip: string; port: number; folder: string; concurrency: number };
+type ServerInfo = { url: string; local_ip: string; port: number; folder: string };
+type ConnectedClient = { id: string; kind: string; browser: string; last_seen_ms: number };
 type Transfer = {
   id: string; name: string; direction: "upload" | "download";
   status: "transferring" | "complete" | "failed"; completed_bytes: number;
@@ -43,6 +44,7 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
     stop: <><rect x="5" y="5" width="14" height="14" rx="3" /><path d="M9 9h6v6H9z" fill="currentColor" stroke="none" /></>,
     clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
     smartphone: <><rect x="6" y="2.5" width="12" height="19" rx="2.5" /><path d="M10 18.5h4" /></>,
+    monitor: <><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8m-4-4v4" /></>,
     shield: <><path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11z" /><path d="m9 12 2 2 4-4" /></>,
     chevron: <path d="m7 10 5 5 5-5" />,
     sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42" /></>,
@@ -81,10 +83,11 @@ export function App() {
   const [folder, setFolder] = useState("");
   const [server, setServer] = useState<ServerInfo | null>(null);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
-  const [concurrency, setConcurrency] = useState(2);
+  const [connectedClients, setConnectedClients] = useState<ConnectedClient[]>([]);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState<"folder" | "server" | null>(null);
+  const [disconnectingClient, setDisconnectingClient] = useState<string | null>(null);
   const [theme, setTheme] = useState<Theme>(() => {
     const saved = localStorage.getItem("bati-theme");
     return saved === "dark" || saved === "light" ? saved : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -121,6 +124,11 @@ export function App() {
     setTransfers(records);
   }, []);
 
+  const refreshConnectedClients = useCallback(async () => {
+    const records = await invoke<ConnectedClient[]>("get_connected_clients").catch(() => null);
+    if (records) setConnectedClients(records);
+  }, []);
+
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
@@ -144,6 +152,16 @@ export function App() {
     return () => { active = false; unlisten?.(); };
   }, [refreshTransfers]);
 
+  useEffect(() => {
+    if (!server) {
+      setConnectedClients([]);
+      return;
+    }
+    void refreshConnectedClients();
+    const interval = window.setInterval(() => { void refreshConnectedClients(); }, 2500);
+    return () => window.clearInterval(interval);
+  }, [server?.url, refreshConnectedClients]);
+
   async function pickFolder() {
     if (busy) return;
     setError(""); setBusy("folder");
@@ -160,9 +178,20 @@ export function App() {
     try {
       if (server) { await invoke("stop_server"); setServer(null); }
       else if (!folder) setError(t("chooseFolderFirst"));
-      else { const started = await invoke<ServerInfo>("start_server", { folder, concurrency }); setServer(started); }
+      else { const started = await invoke<ServerInfo>("start_server", { folder }); setServer(started); }
     } catch (reason) { setError(String(reason)); }
     finally { setBusy(null); }
+  }
+
+  async function disconnectClient(client: ConnectedClient) {
+    if (disconnectingClient) return;
+    setDisconnectingClient(client.id);
+    setError("");
+    try {
+      await invoke("disconnect_client", { clientId: client.id });
+      await refreshConnectedClients();
+    } catch (reason) { setError(String(reason)); }
+    finally { setDisconnectingClient(null); }
   }
 
   async function copyAddress() {
@@ -197,8 +226,9 @@ export function App() {
           <div className="card-heading"><div><h2>{t("chooseWhatToShare")}</h2><p>{t("onlyFolderVisible")}</p></div></div>
           <button className="folder-picker" type="button" onClick={pickFolder} disabled={Boolean(server) || Boolean(busy)}><span className="folder-badge"><Icon name="folder" size={18}/></span><span className="folder-path">{folder || (isAndroid ? t("usePrivateStorage") : t("selectComputerFolder"))}</span><span className="change-label">{busy === "folder" ? t("opening") : folder ? (isAndroid ? t("privateStorage") : t("change")) : (isAndroid ? t("privateStorage") : t("browse"))}</span></button>
           <div className="folder-foot"><Icon name="shield" size={14}/><span>{isAndroid ? t("privateFiles") : t("selectedFiles")}</span></div>
-          <div className="setting-row"><div><strong>{t("transferLimit")}</strong><span>{t("filesAtSameTime")}</span></div><label className="select-wrap"><select value={concurrency} disabled={Boolean(server)} onChange={event => setConcurrency(Number(event.target.value))} aria-label={t("transferLimit")}><option value={1}>{t("transferOne")}</option><option value={2}>{t("transferTwo")}</option><option value={3}>{t("transferThree")}</option><option value={4}>{t("transferFour")}</option><option value={6}>{t("transferSix")}</option><option value={8}>{t("transferEight")}</option></select><Icon name="chevron" size={15}/></label></div>
-          <button className={`server-button ${server ? "stop" : "start"}`} type="button" onClick={toggleServer} disabled={busy !== null || (!server && !folder)}>{server ? <><Icon name="stop" size={17}/> {busy === "server" ? t("stopping") : t("stopSharing")}</> : <><Icon name="wifi" size={18}/> {busy === "server" ? t("starting") : t("startSharing")}</>}</button>
+          <button className={`server-button ${server ? "stop" : "start"} ${busy === "server" ? "is-loading" : ""}`} type="button" onClick={toggleServer} disabled={busy !== null || (!server && !folder)} aria-busy={busy === "server"}>
+            {busy === "server" ? <><span className="button-spinner" aria-hidden="true"/>{server ? t("stopping") : t("starting")}</> : server ? <><Icon name="stop" size={17}/>{t("stopSharing")}</> : <><Icon name="wifi" size={18}/>{t("startSharing")}</>}
+          </button>
           {error && <div className="error-box" role="alert"><span className="error-mark">!</span><span>{error}</span></div>}
           <div className="network-note"><Icon name="wifi" size={15}/><span>{t("sameWifi")}</span></div>
         </section>
@@ -206,6 +236,7 @@ export function App() {
         <section className={`card connect-card ${server ? "is-running" : ""}`}>
           <div className="section-label"><span className="section-number">02</span><span>{t("sectionConnect")}</span>{server && <span className="live-badge"><i/> LIVE</span>}</div>
           {server ? <div className="connect-content"><div className="qr-frame"><QrCode value={connectUrl} label={t("qrLabel")}/></div><div className="connect-details"><p className="connect-instruction">{t("scanPhone")}</p><div className="address-box"><div className="address-label">{t("privateLink")}</div><div className="address-line"><span className="address-value" title={connectUrl}>{connectUrl}</span><button type="button" className="copy-button" onClick={copyAddress}><Icon name={copied ? "check" : "copy"} size={15}/>{copied ? t("copied") : t("copy")}</button></div></div><div className="session-info"><span><Icon name="shield" size={14}/> {t("protectedSession")}</span><span><Icon name="clock" size={14}/> {t("stopsWithSharing")}</span></div></div></div> : <div className="connect-empty"><div className="empty-qr"><div className="empty-grid">{Array.from({ length: 49 }, (_, index) => <i key={index} className={[0,1,2,7,9,14,21,28,35,42,43,44,4,5,6,12,13,18,19,20,26,27,32,33,34,40,41,46,47,48].includes(index) ? "filled" : ""}/>)}</div></div><div className="empty-copy"><strong>{t("connectionAppears")}</strong><span>{t("chooseAndStart")}</span></div></div>}
+          {server && <div className="connected-devices" aria-live="polite"><div className="devices-heading"><strong>{t("connectedDevices")}</strong><span className="device-count">{connectedClients.length}</span></div>{connectedClients.length ? <div className="device-list">{connectedClients.map(client => <div className="device-row" key={client.id}><div className="device-icon"><Icon name={["iphone", "ipad", "android_phone", "android_tablet"].includes(client.kind) ? "smartphone" : "monitor"} size={17}/></div><div className="device-copy"><strong>{t(client.kind as MessageKey)}</strong><span>{client.browser} · {t("connectedNow")}</span></div><button className="device-disconnect" type="button" onClick={() => void disconnectClient(client)} disabled={disconnectingClient !== null} aria-label={`${t("disconnectDevice")} ${t(client.kind as MessageKey)}`}>{disconnectingClient === client.id ? t("disconnectingDevice") : t("disconnectDevice")}</button></div>)}</div> : <p className="devices-empty">{t("waitingForDevices")}</p>}</div>}
         </section>
       </div>
 
